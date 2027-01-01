@@ -38,7 +38,8 @@ Options / env vars:
   `https://redteam-blueteam-arena.lovable.app`)
 - `--id <id>` / `STUDENT_ID`, `--token <token>` / `STUDENT_TOKEN`
 - `--launcher-port`, `--lab1-port`, `--lab2-port`, `--lab3-port` (or env `LAUNCHER_PORT`, `LAB1_PORT`,
-  `LAB2_PORT`, `LAB3_PORT`)
+  `LAB2_PORT`, `LAB3_PORT`). If a preferred port is already taken, the app automatically switches
+  to the next open localhost port and prints the URLs that are actually in use.
 
 ## Scoring
 

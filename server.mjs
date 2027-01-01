@@ -122,10 +122,12 @@ async function main() {
     process.exit(1);
   }
 
-  const launcherPort = portFrom(argv, "--launcher-port", "LAUNCHER_PORT", 8787);
-  const lab1Port = portFrom(argv, "--lab1-port", "LAB1_PORT", 4101);
-  const lab2Port = portFrom(argv, "--lab2-port", "LAB2_PORT", 4102);
-  const lab3Port = portFrom(argv, "--lab3-port", "LAB3_PORT", 4103);
+  const requested = {
+    launcher: portFrom(argv, "--launcher-port", "LAUNCHER_PORT", 8787),
+    lab1: portFrom(argv, "--lab1-port", "LAB1_PORT", 4101),
+    lab2: portFrom(argv, "--lab2-port", "LAB2_PORT", 4102),
+    lab3: portFrom(argv, "--lab3-port", "LAB3_PORT", 4103),
+  };
 
   const attestor = createAttestor(cfg, ROOT);
   const vhost1 = createVirtualHost("lab1", () => attestor.awardRootLocal("lab1"));
@@ -137,10 +139,11 @@ async function main() {
   const lab3 = createLab3({ vhost: vhost3 });
 
   const servers = [];
+  const actualPorts = { lab1: 0, lab2: 0, lab3: 0 };
 
   function makeServer(handler, name) {
     return http.createServer((req, res) => {
-      Promise.resolve(handler(req, res)).catch((e) => {
+      Promise.resolve(handler(req, res)).catch(() => {
         try {
           sendJson(res, 500, { ok: false, error: "internal error" });
         } catch {
@@ -151,6 +154,40 @@ async function main() {
       res.on("error", () => {});
       void name;
     });
+  }
+
+  async function bindWithFallback(name, handler, preferred) {
+    let lastErr = null;
+    for (let offset = 0; offset <= 50; offset++) {
+      const port = preferred + offset;
+      const srv = makeServer(handler, name);
+      try {
+        await new Promise((resolve, reject) => {
+          const onError = (err) => {
+            srv.removeListener("listening", onListening);
+            reject(err);
+          };
+          const onListening = () => {
+            srv.removeListener("error", onError);
+            resolve();
+          };
+          srv.once("error", onError);
+          srv.once("listening", onListening);
+          srv.listen(port, "127.0.0.1");
+        });
+        return { srv, port };
+      } catch (e) {
+        lastErr = e;
+        try {
+          srv.close();
+        } catch {
+          /* ignore */
+        }
+        if (e && e.code === "EADDRINUSE") continue;
+        throw e;
+      }
+    }
+    throw lastErr || new Error("no free port near " + preferred);
   }
 
   async function launcherHandler(req, res) {
@@ -174,37 +211,46 @@ async function main() {
       return sendText(res, 200, "User-agent: *\nDisallow: /\n", "text/plain");
     }
     if (method === "GET" && p === "/") {
-      return sendHtml(res, 200, launcherPage(cfg, { lab1: lab1Port, lab2: lab2Port, lab3: lab3Port }));
+      return sendHtml(res, 200, launcherPage(cfg, actualPorts));
     }
     if (p.startsWith("/api/")) return sendJson(res, 404, { ok: false, error: "not found" });
     return sendText(res, 404, "Not found");
   }
 
-  const ports = [
-    { name: "launcher", port: launcherPort, handler: launcherHandler },
-    { name: "aurora-notes", port: lab1Port, handler: lab1 },
-    { name: "opsagent", port: lab2Port, handler: lab2 },
-    { name: "vaultward", port: lab3Port, handler: lab3 },
-  ];
+  const lab1Bind = await bindWithFallback("aurora-notes", lab1, requested.lab1);
+  actualPorts.lab1 = lab1Bind.port;
+  servers.push(lab1Bind.srv);
+  const lab2Bind = await bindWithFallback("opsagent", lab2, requested.lab2);
+  actualPorts.lab2 = lab2Bind.port;
+  servers.push(lab2Bind.srv);
+  const lab3Bind = await bindWithFallback("vaultward", lab3, requested.lab3);
+  actualPorts.lab3 = lab3Bind.port;
+  servers.push(lab3Bind.srv);
+  const launcherBind = await bindWithFallback("launcher", launcherHandler, requested.launcher);
+  const launcherPort = launcherBind.port;
+  servers.push(launcherBind.srv);
 
-  // The launcher page needs the actual lab ports (defaults are 4101-4103).
-  for (const p of ports) {
-    const srv = makeServer(p.handler, p.name);
-    servers.push(srv);
-    await new Promise((resolve, reject) => {
-      srv.once("error", reject);
-      srv.listen(p.port, "127.0.0.1", () => resolve());
-    });
-  }
+  const rebased = [
+    ["launcher", requested.launcher, launcherPort],
+    ["lab1", requested.lab1, actualPorts.lab1],
+    ["lab2", requested.lab2, actualPorts.lab2],
+    ["lab3", requested.lab3, actualPorts.lab3],
+  ].filter((row) => row[1] !== row[2]);
 
   console.log("");
   console.log("OffSec vs DefSec — Local Labs (no Docker, Node.js " + process.versions.node + ")");
   console.log("Student: " + (cfg.student_name || "unknown") + " → " + (cfg.server || "no server"));
+  if (rebased.length) {
+    console.log(
+      "Preferred port(s) busy — switched to open ports: " +
+        rebased.map((r) => r[0] + " " + r[1] + " → " + r[2]).join(", "),
+    );
+  }
   console.log("");
   console.log("  Launcher / solve status : http://localhost:" + launcherPort);
-  console.log("  Lab 1 — Aurora Notes    : http://localhost:" + lab1Port + "  (250 pts)");
-  console.log("  Lab 2 — OpsAgent        : http://localhost:" + lab2Port + "  (300 pts)");
-  console.log("  Lab 3 — Vaultward       : http://localhost:" + lab3Port + "  (400 pts)");
+  console.log("  Lab 1 — Aurora Notes    : http://localhost:" + actualPorts.lab1 + "  (250 pts)");
+  console.log("  Lab 2 — OpsAgent        : http://localhost:" + actualPorts.lab2 + "  (300 pts)");
+  console.log("  Lab 3 — Vaultward       : http://localhost:" + actualPorts.lab3 + "  (400 pts)");
   console.log("");
   console.log("Root access in a lab auto-reports the solve to the leaderboard.");
   console.log("Press Ctrl+C to stop.");
