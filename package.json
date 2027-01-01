@@ -1,0 +1,13 @@
+{
+  "name": "offsec-defsec-local-labs",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "description": "OffSec vs DefSec localhost labs (Aurora Notes, OpsAgent, Vaultward). No Docker, Node.js 18+. Root access auto-reports to the hosted leaderboard.",
+  "scripts": {
+    "start": "node server.mjs"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
