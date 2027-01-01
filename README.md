@@ -1,17 +1,17 @@
-# OffSec vs DefSec — Local Labs
+# OffSec vs DefSec — AegisVault Local Lab Pack
 
-Three realistic localhost targets for the OffSec vs DefSec exam, served from one zero-dependency
-Node.js app. **No Docker.** Root access in any lab auto-reports the solve to the hosted control
-plane and adds the lab's points to your leaderboard score.
+A hardened native Windows x64 challenge: **AegisVault.exe** — a local security console
+with **three exploit stages**. The challenge source is not published. No flags and no
+Docker. A tiny Node.js launcher connects the executable to the hosted leaderboard.
 
-- Lab 1 — **Aurora Notes** (AI notes workspace): `http://localhost:4101`
-- Lab 2 — **OpsAgent** (AI ops console): `http://localhost:4102`
-- Lab 3 — **Vaultward** (team secrets vault): `http://localhost:4103`
-- Launcher / solve status: `http://localhost:8787`
+- Stage I — **License Core** (`250 pts`): native license verification in the executable.
+- Stage II — **Telemetry Uplink** (`300 pts`): native diagnostic frame decoder.
+- Stage III — **Policy Audit** (`400 pts`): native audit tag formatter.
 
 ## Requirements
 
-- Node.js 18 or newer (no `npm install`, no dependencies, no Docker)
+- **Node.js 18+** (launcher only, no `npm install`)
+- **Windows 10/11 x64** — or Linux/macOS with **Wine** (`wine` / `wine64`)
 
 ## Quick start
 
@@ -29,40 +29,50 @@ Windows:
 start.bat <student_id> <student_token>
 ```
 
-The first run pulls your lab configuration from the hosted control plane and stores it in
-`config.json` (gitignored). After that, `./start.sh` alone starts the labs again.
+The launcher fetches your lab session from the hosted control plane, starts
+`bin/AegisVault.exe`, and keeps a small localhost relay open so stage solves can be
+attested automatically. Keep the launcher window open while you work.
 
-Options / env vars:
+### Activation key
 
-- `--server <url>` or `LAB_SERVER` — control plane origin (default
-  `https://redteam-blueteam-arena.lovable.app`)
-- `--id <id>` / `STUDENT_ID`, `--token <token>` / `STUDENT_TOKEN`
-- `--launcher-port`, `--lab1-port`, `--lab2-port`, `--lab3-port` (or env `LAUNCHER_PORT`, `LAB1_PORT`,
-  `LAB2_PORT`, `LAB3_PORT`). If a preferred port is already taken, the app automatically switches
-  to the next open localhost port and prints the URLs that are actually in use.
+The console activation key is **your current Aegis Vault account password** — the password
+emailed to you when your account was approved. It is verified securely through the
+control plane; the launcher does not store it. Your existing account password and all
+leaderboard data stay as they are.
 
 ## Scoring
 
-- Lab 1 = 250 pts, Lab 2 = 300 pts, Lab 3 = 400 pts (950 lab points total, + up to 50 admin bonus).
-- There are no flags. Getting root in a lab triggers the local app to attest the solve with the
-  hosted control plane, which awards the points on your leaderboard automatically.
-- The launcher page (`http://localhost:8787`) shows which labs are solved locally and whether the
-  leaderboard has verified them.
+- Stage I = 250 pts, Stage II = 300 pts, Stage III = 400 pts (950 lab points total, + up to
+  50 admin bonus).
+- A stage root is reported immediately to the hosted leaderboard and attributed to your
+  student account. There are no manual flags to submit.
+- Stages must be completed in order inside the same session: License Core → Telemetry
+  Uplink → Policy Audit.
 
-## Reset a lab
+## Options
 
-Delete `local-state.json` (solve status) and restart. Lab filesystems reset on every restart.
+- `--server <url>` or `LAB_SERVER` — control plane origin (default
+  `https://redteam-blueteam-arena.lovable.app`)
+- `--port <n>` / `--launcher-port <n>` or `LAUNCHER_PORT` — local relay port (default
+  `8787`; if busy, the next free port is picked automatically)
+- `--no-launch` — only start the relay, do not spawn `AegisVault.exe`
+- `--help` — usage
 
 ## Files
 
 ```
-server.mjs        entry point — starts the launcher + 3 lab servers, loads config
-lib/config.mjs    CLI/env parsing + config fetch from the hosted control plane
-lib/attest.mjs    challenge/attest client + local solve state
-lib/shell.mjs     per-lab virtual filesystem + shell emulator
-lib/web.mjs       small HTTP helpers
-lib/ui.mjs        shared site CSS/layout helpers
-labs/aurora.mjs   Lab 1 — Aurora Notes web app
-labs/opsagent.mjs Lab 2 — OpsAgent web app
-labs/vaultward.mjs Lab 3 — Vaultward web app
+server.mjs           Node.js launcher + localhost attestation relay
+bin/AegisVault.exe   hardened Windows x64 challenge (3 stages)
+bin/AegisVault.exe.sha256
+start.sh / start.bat  shortcuts for server.mjs
 ```
+
+## Troubleshooting
+
+- **Activation failed** — use the password from your account approval email for this
+  student account. Passwords can be reset by the instructor if lost.
+- **AegisVault.exe did not open on Linux** — install Wine (`wine64`) and run
+  `wine bin/AegisVault.exe` while the launcher is running.
+- **Stage verified locally but not on leaderboard** — make sure the launcher window is
+  still open and you have network access to the control plane. Re-running the launcher
+  restarts `AegisVault.exe`; the server is authoritative for scored stages.

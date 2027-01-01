@@ -1,268 +1,389 @@
+// AegisVault local lab launcher — starts AegisVault.exe and relays its
+// activation + stage solves to the hosted OffSec vs DefSec control plane.
 import http from "node:http";
+import https from "node:https";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-
-import { parseArgs, usage } from "./lib/config.mjs";
-import { resolveConfig } from "./lib/config.mjs";
-import { createAttestor, LAB_NAMES, LAB_POINTS } from "./lib/attest.mjs";
-import { createVirtualHost } from "./lib/shell.mjs";
-import { createLab1 } from "./labs/aurora.mjs";
-import { createLab2 } from "./labs/opsagent.mjs";
-import { createLab3 } from "./labs/vaultward.mjs";
-import { readJson, sendHtml, sendJson, sendText } from "./lib/web.mjs";
+import { createHmac, randomBytes } from "node:crypto";
+import { spawn, spawnSync } from "node:child_process";
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
+const LAB_POINTS = { lab1: 250, lab2: 300, lab3: 400 };
+const LAB_NAMES = {
+  lab1: "AegisVault I — License Core",
+  lab2: "AegisVault II — Telemetry Uplink",
+  lab3: "AegisVault III — Policy Audit",
+};
+const DEFAULT_SERVER = "https://redteam-blueteam-arena.lovable.app";
 
-function portFrom(args, flag, envName, fallback) {
-  const idx = args.indexOf(flag);
-  if (idx >= 0 && args[idx + 1]) {
-    const n = Number(args[idx + 1]);
-    if (Number.isFinite(n) && n > 0) return n;
-  }
-  const env = Number(process.env[envName]);
-  return Number.isFinite(env) && env > 0 ? env : fallback;
+function usage() {
+  return `AegisVault local lab pack
+
+Usage:
+  ./start.sh <student_id> <student_token> [options]
+  start.bat <student_id> <student_token> [options]
+
+Options:
+  --server <url>   control plane origin (default: ${DEFAULT_SERVER})
+  --port <n>       local launcher port (default: 8787, auto-picks next free port)
+  --no-launch      do not start AegisVault.exe automatically
+  --help           show this help
+
+The activation key for AegisVault.exe is your current Aegis Vault account password
+(the password from your approval email).`;
 }
 
-function launcherPage(cfg, labPorts) {
-  const css = `
-    :root{color-scheme:dark}
-    *{box-sizing:border-box}
-    body{margin:0;background:#0a0c12;color:#e8edf7;font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;font-size:15px;line-height:1.5}
-    .wrap{max-width:900px;margin:0 auto;padding:36px 20px 60px}
-    h1{font-size:26px;margin:6px 0 4px;letter-spacing:-.02em}
-    .eyebrow{color:#94a0b8;text-transform:uppercase;letter-spacing:.08em;font-size:11px;margin:0}
-    .muted{color:#94a0b8;font-size:13px}
-    .grid{display:grid;gap:14px;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));margin-top:22px}
-    .card{display:block;background:#11151f;border:1px solid #232a3a;border-radius:14px;padding:18px;text-decoration:none;color:inherit}
-    .card:hover{border-color:#7c5cff}
-    .row{display:flex;align-items:center;justify-content:space-between;gap:10px}
-    .pill{font-size:11px;padding:2px 10px;border-radius:99px;border:1px solid #232a3a;color:#94a0b8;text-transform:uppercase;letter-spacing:.04em;white-space:nowrap}
-    .pill.ok{color:#34d399;border-color:rgba(52,211,153,.4);background:rgba(52,211,153,.08)}
-    .pill.warn{color:#fbbf24;border-color:rgba(251,191,36,.4);background:rgba(251,191,36,.08)}
-    .pill.bad{color:#f87171;border-color:rgba(248,113,113,.4);background:rgba(248,113,113,.08)}
-    .banner{margin-top:18px;padding:12px 14px;border:1px solid #232a3a;border-radius:12px;background:#11151f;font-size:13px;color:#94a0b8}
-    .banner.ok{color:#34d399;border-color:rgba(52,211,153,.4)}
-    button{background:#161b28;border:1px solid #232a3a;color:#e8edf7;border-radius:8px;padding:7px 12px;font:inherit;font-size:12px;cursor:pointer}
-    button:hover{border-color:#7c5cff}
-    code{color:#22d3ee;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.92em}
-  `;
-  return (
-    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">" +
-    "<title>OffSec vs DefSec — Local Labs</title><style>" +
-    css +
-    "</style></head><body><div class=\"wrap\">" +
-    "<p class=\"eyebrow\">Local lab pack · running on your machine</p>" +
-    "<h1>OffSec <span style=\"color:#34d399\">vs</span> DefSec — Local Labs</h1>" +
-    "<p class=\"muted\">Student: <b>" +
-    String(cfg.student_name || "unknown").replace(/[<>&]/g, "") +
-    "</b> · Control plane: <code>" +
-    String(cfg.server || "—").replace(/[<>&]/g, "") +
-    "</code></p>" +
-    "<div id=\"summary\" class=\"banner\">Loading solve status…</div>" +
-    "<div id=\"labs\" class=\"grid\"></div>" +
-    "<div class=\"row\" style=\"margin-top:18px\">" +
-    "<p class=\"muted\" style=\"margin:0\">No flags. Root access in a lab auto-verifies and adds the points to your leaderboard score.</p>" +
-    "<button id=\"retry\">Re-check verification</button>" +
-    "</div>" +
-    "<div id=\"toast\" class=\"banner\" style=\"display:none\"></div>" +
-    "</div><script>\n" +
-    "var NAMES=" +
-    JSON.stringify({ lab1: "Aurora Notes", lab2: "OpsAgent", lab3: "Vaultward" }) +
-    ";\n" +
-    "var PORTS=" +
-    JSON.stringify(labPorts) +
-    ";\n" +
-    "var ORIGIN=location.protocol+'//'+location.hostname;\n" +
-    "function pillFor(st){\n" +
-    "  if(st.solved_local&&st.verified)return '<span class=\"pill ok\">root verified · +'+(st.points||0)+' pts</span>';\n" +
-    "  if(st.solved_local)return '<span class=\"pill warn\">root found · verifying…</span>';\n" +
-    "  return '<span class=\"pill\">not solved</span>';\n" +
-    "}\n" +
-    "async function refresh(){\n" +
-    "  try{\n" +
-    "    var s=await (await fetch('/api/local/status')).json();\n" +
-    "    var verified=0,total=0;\n" +
-    "    ['lab1','lab2','lab3'].forEach(function(k){if(s.labs[k]&&s.labs[k].verified)verified++;if(s.labs[k]&&s.labs[k].solved_local)total++;});\n" +
-    "    var sum=document.getElementById('summary');\n" +
-    "    var errors=['lab1','lab2','lab3'].filter(function(k){return s.labs[k]&&s.labs[k].solved_local&&!s.labs[k].verified&&s.labs[k].last_error;}).map(function(k){return k+': '+s.labs[k].last_error;});\n" +
-    "    if(errors.length){sum.className='banner';sum.textContent='Verification pending — '+errors.join(' | ');}\n" +
-    "    else if(verified>0){sum.className='banner ok';sum.textContent=verified+' of 3 local labs verified on the leaderboard.';}\n" +
-    "    else{sum.className='banner';sum.textContent='No lab solved yet. Hack any of the three targets below.';}\n" +
-    "    document.getElementById('labs').innerHTML=['lab1','lab2','lab3'].map(function(k){\n" +
-    "      var st=s.labs[k]||{};\n" +
-    "      return '<a class=\"card\" href=\"'+ORIGIN+':'+PORTS[k]+'/\"><div class=\"row\"><b>'+NAMES[k]+'</b>'+pillFor(st)+'</div><div class=\"muted\">'+k+' · '+PORTS[k]+' · '+(st.points||0)+' pts</div></a>';\n" +
-    "    }).join('');\n" +
-    "  }catch(e){}\n" +
-    "}\n" +
-    "document.getElementById('retry').addEventListener('click',async function(){\n" +
-    "  var toast=document.getElementById('toast');toast.style.display='block';toast.textContent='Re-checking verification…';\n" +
-    "  try{\n" +
-    "    for(var k of ['lab1','lab2','lab3']){await fetch('/api/local/attest',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({lab:k})});}\n" +
-    "    toast.textContent='Verification re-checked.';\n" +
-    "  }catch(e){toast.textContent=String(e);}\n" +
-    "  refresh();\n" +
-    "});\n" +
-    "refresh();setInterval(refresh,2000);\n" +
-    "</script></body></html>"
-  );
+function parseArgs(argv) {
+  const out = { server: process.env.LAB_SERVER || DEFAULT_SERVER, port: 8787, launch: true };
+  const pos = [];
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--help" || a === "-h") out.help = true;
+    else if (a === "--no-launch") out.launch = false;
+    else if (a === "--id") out.id = argv[++i] || "";
+    else if (a === "--token") out.token = argv[++i] || "";
+    else if (a === "--server") out.server = argv[++i] || out.server;
+    else if (a === "--port") out.port = Number(argv[++i]) || 8787;
+    else if (a === "--launcher-port") out.port = Number(argv[++i]) || 8787;
+    else if (a.startsWith("--")) {
+      // ignore unknown flags gracefully
+    } else pos.push(a);
+  }
+  if (!out.id && pos[0]) out.id = pos[0];
+  if (!out.token && pos[1]) out.token = pos[1];
+  if (process.env.STUDENT_ID && !out.id) out.id = process.env.STUDENT_ID;
+  if (process.env.STUDENT_TOKEN && !out.token) out.token = process.env.STUDENT_TOKEN;
+  if (process.env.LAUNCHER_PORT && out.port === 8787) out.port = Number(process.env.LAUNCHER_PORT) || 8787;
+  return out;
+}
+
+function requestJson(urlStr, opts = {}) {
+  const u = new URL(urlStr);
+  const mod = u.protocol === "http:" ? http : https;
+  const body = opts.body === undefined ? null : JSON.stringify(opts.body);
+  return new Promise((resolve, reject) => {
+    const req = mod.request(
+      u,
+      {
+        method: opts.method || (body ? "POST" : "GET"),
+        headers: body
+          ? { "content-type": "application/json", "content-length": Buffer.byteLength(body) }
+          : {},
+        timeout: 12000,
+      },
+      (res) => {
+        let data = "";
+        res.setEncoding("utf8");
+        res.on("data", (c) => (data += c));
+        res.on("end", () => {
+          let json = null;
+          try {
+            json = JSON.parse(data);
+          } catch {
+            /* non-json */
+          }
+          resolve({ status: res.statusCode || 0, json, raw: data });
+        });
+      },
+    );
+    req.on("timeout", () => req.destroy(new Error("request timeout")));
+    req.on("error", reject);
+    if (body) req.write(body);
+    req.end();
+  });
+}
+
+function safeEqual(a, b) {
+  return typeof a === "string" && typeof b === "string" && a.length === b.length && a === b;
+}
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let data = "";
+    req.setEncoding("utf8");
+    req.on("data", (c) => {
+      data += c;
+      if (data.length > 32768) req.destroy(new Error("body too large"));
+    });
+    req.on("end", () => {
+      try {
+        resolve(data ? JSON.parse(data) : {});
+      } catch {
+        reject(new Error("invalid json"));
+      }
+    });
+    req.on("error", reject);
+  });
+}
+
+function sendJson(res, status, obj) {
+  const data = JSON.stringify(obj);
+  res.writeHead(status, {
+    "content-type": "application/json; charset=utf-8",
+    "content-length": Buffer.byteLength(data),
+    "cache-control": "no-store",
+  });
+  res.end(data);
+}
+
+function launcherPage(cfg, port, session) {
+  const stages = ["lab1", "lab2", "lab3"].map((lab, i) => {
+    const done = session.solved[lab];
+    return `<div class="stage ${done ? "done" : ""}">
+      <div class="num">0${i + 1}</div>
+      <div><b>${LAB_NAMES[lab]}</b><div class="muted">${LAB_POINTS[lab]} pts · ${done ? "verified on leaderboard" : "pending"}</div></div>
+    </div>`;
+  }).join("");
+  const esc = (s) => String(s || "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+  return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AegisVault — Local Lab Launcher</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#070d19;color:#e8f0fc;font-family:ui-sans-serif,system-ui,"Segoe UI",sans-serif;line-height:1.5}
+.wrap{max-width:860px;margin:0 auto;padding:34px 20px 60px}.pill{display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border:1px solid #1f2d46;border-radius:99px;font:600 10px ui-monospace,Consolas,monospace;color:#84a0c0;text-transform:uppercase;letter-spacing:.08em}
+h1{font-size:26px;margin:12px 0 4px}p{color:#8ea2be;font-size:13px}.muted{color:#6f84a2;font-size:11px}
+.card{margin-top:18px;padding:20px;border:1px solid #1f2d46;border-radius:14px;background:#0e182a}
+code{font-family:ui-monospace,Consolas,monospace;color:#22d3ee;font-size:12px}
+.stage{display:flex;align-items:center;gap:12px;padding:12px 14px;border:1px solid #1f2d46;border-radius:10px;background:#0b1424;margin-top:8px}
+.stage .num{font:700 11px ui-monospace,Consolas,monospace;color:#22d3ee;width:28px}.stage.done{border-color:#166b54;background:#0b2b25}.stage.done .num{color:#34d399}
+.ok{color:#34d399}.warn{color:#fbbf24}.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:10px}
+</style></head><body><div class="wrap">
+<span class="pill">AegisVault · local lab pack</span>
+<h1>OffSec vs DefSec — AegisVault.exe</h1>
+<p>Student: <b>${esc(cfg.student_name || "unknown")}</b> · <code>${esc(cfg.student_email || "")}</code><br>
+Keep this launcher window open while you work in AegisVault.exe. The executable sends verified stage completions back through this local channel.</p>
+<div class="card">
+  <div class="row"><b>Console access</b><span class="${session.unlocked ? "ok" : "warn"}">${session.unlocked ? "unlocked" : "awaiting current account password"}</span></div>
+  <p class="muted">The activation key for AegisVault.exe is your current account password from the approval email. Nothing is stored by this launcher.</p>
+  <div>${stages}</div>
+  <div class="row"><span class="muted">Launcher port ${port} · control plane ${esc(cfg.server || "")}</span></div>
+</div>
+<p class="muted" style="margin-top:18px">If AegisVault.exe is not open, run <code>bin/AegisVault.exe</code> manually from a terminal started by this launcher, or restart <code>start.bat / start.sh</code>.</p>
+</div><script>setTimeout(function(){location.reload()},2500)</script></body></html>`;
 }
 
 async function main() {
-  const argv = process.argv.slice(2);
-  const opts = parseArgs(argv);
+  const opts = parseArgs(process.argv.slice(2));
   if (opts.help) {
     console.log(usage());
     return;
   }
+  if (!opts.id || !opts.token) {
+    console.error("Missing student id/token.\n\n" + usage());
+    process.exit(1);
+  }
   let cfg;
   try {
-    cfg = await resolveConfig(ROOT, opts);
+    const r = await requestJson(
+      `${opts.server.replace(/\/$/, "")}/api/labs/local/config?id=${encodeURIComponent(opts.id)}&token=${encodeURIComponent(opts.token)}`,
+    );
+    if (r.status !== 200 || !r.json || !r.json.labs) {
+      throw new Error((r.json && r.json.error) || `config HTTP ${r.status}`);
+    }
+    cfg = r.json;
+    for (const lab of ["lab1", "lab2", "lab3"]) {
+      if (!cfg.labs?.[lab]?.lt || !cfg.labs?.[lab]?.aegis_key) {
+        throw new Error(`config missing ${lab} keys — check your student id/token`);
+      }
+    }
+    if (!cfg.student_email) {
+      throw new Error("config missing student email — update the control plane and retry");
+    }
   } catch (e) {
-    console.error(String((e && e.message) || e));
+    console.error("Could not load lab config: " + (e && e.message ? e.message : e));
     process.exit(1);
   }
 
-  const requested = {
-    launcher: portFrom(argv, "--launcher-port", "LAUNCHER_PORT", 8787),
-    lab1: portFrom(argv, "--lab1-port", "LAB1_PORT", 4101),
-    lab2: portFrom(argv, "--lab2-port", "LAB2_PORT", 4102),
-    lab3: portFrom(argv, "--lab3-port", "LAB3_PORT", 4103),
+  const ticket = randomBytes(24).toString("hex");
+  const session = { unlocked: false, solved: { lab1: false, lab2: false, lab3: false } };
+  const serverBase = opts.server.replace(/\/$/, "");
+
+  function authorized(req, body) {
+    return Boolean(body && safeEqual(String(body.ticket || ""), ticket));
+  }
+
+  const handler = async (req, res) => {
+    try {
+      const u = new URL(req.url || "/", "http://localhost");
+      const p = u.pathname;
+      const method = (req.method || "GET").toUpperCase();
+      if (method === "GET" && p === "/") {
+        const html = launcherPage(cfg, actualPort, session);
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+        res.end(html);
+        return;
+      }
+      if (method === "GET" && p === "/api/status") {
+        return sendJson(res, 200, {
+          ok: true,
+          student_name: cfg.student_name,
+          student_email: cfg.student_email,
+          unlocked: session.unlocked,
+          stages: session.solved,
+        });
+      }
+      if (method === "GET" && p === "/robots.txt") {
+        res.writeHead(200, { "content-type": "text/plain" });
+        res.end("User-agent: *\nDisallow: /\n");
+        return;
+      }
+      if (method === "POST" && p === "/api/verify-password") {
+        const body = await readBody(req);
+        if (!authorized(req, body)) return sendJson(res, 403, { ok: false, error: "invalid session" });
+        const password = String(body.password || "");
+        if (!password) return sendJson(res, 400, { ok: false, error: "password required" });
+        try {
+          const r = await requestJson(`${serverBase}/api/labs/local/verify-password`, {
+            method: "POST",
+            body: { id: cfg.student_id, token: opts.token, password },
+          });
+          if (r.status === 200 && r.json && r.json.ok === true) {
+            session.unlocked = true;
+            return sendJson(res, 200, { ok: true });
+          }
+          return sendJson(res, r.status === 429 ? 429 : 401, {
+            ok: false,
+            error: (r.json && r.json.error) || "activation failed",
+          });
+        } catch (e) {
+          return sendJson(res, 502, { ok: false, error: "control plane unreachable" });
+        }
+      }
+      if (method === "POST" && p === "/api/solve") {
+        const body = await readBody(req);
+        if (!authorized(req, body)) return sendJson(res, 403, { ok: false, error: "invalid session" });
+        if (!session.unlocked) return sendJson(res, 403, { ok: false, error: "activation required" });
+        const stage = Number(body.stage);
+        if (![1, 2, 3].includes(stage)) return sendJson(res, 400, { ok: false, error: "bad stage" });
+        const lab = "lab" + stage;
+        if (stage > 1 && !session.solved["lab" + (stage - 1)]) {
+          return sendJson(res, 403, { ok: false, error: "previous stage not verified" });
+        }
+        if (session.solved[lab]) {
+          return sendJson(res, 200, { ok: true, already: true, stage, lab, points: LAB_POINTS[lab], labs_solved: stage });
+        }
+        const labCfg = cfg.labs[lab];
+        try {
+          const ch = await requestJson(`${serverBase}/api/labs/local/challenge`, {
+            method: "POST",
+            body: { lab, lt: labCfg.lt },
+          });
+          if (ch.status !== 200 || !ch.json || ch.json.ok !== true) {
+            return sendJson(res, 502, { ok: false, error: (ch.json && ch.json.error) || "challenge failed" });
+          }
+          const proof = createHmac("sha256", labCfg.aegis_key)
+            .update(lab + "|" + ch.json.nonce)
+            .digest("hex");
+          const at = await requestJson(`${serverBase}/api/labs/local/attest`, {
+            method: "POST",
+            body: { lab, lt: labCfg.lt, nonce: ch.json.nonce, proof },
+          });
+          if (at.status !== 200 || !at.json || at.json.ok !== true) {
+            return sendJson(res, 502, { ok: false, error: (at.json && at.json.error) || "attest failed" });
+          }
+          session.solved[lab] = true;
+          return sendJson(res, 200, {
+            ok: true,
+            stage,
+            lab,
+            points: LAB_POINTS[lab],
+            awarded: Boolean(at.json.awarded),
+            already: Boolean(at.json.already),
+            labs_solved: at.json.labs_solved,
+          });
+        } catch (e) {
+          return sendJson(res, 502, { ok: false, error: "control plane unreachable" });
+        }
+      }
+      if (p.startsWith("/api/")) return sendJson(res, 404, { ok: false, error: "not found" });
+      res.writeHead(404, { "content-type": "text/plain" });
+      res.end("Not found");
+    } catch (e) {
+      sendJson(res, 400, { ok: false, error: "bad request" });
+    }
   };
 
-  const attestor = createAttestor(cfg, ROOT);
-  const vhost1 = createVirtualHost("lab1", () => attestor.awardRootLocal("lab1"));
-  const vhost2 = createVirtualHost("lab2", () => attestor.awardRootLocal("lab2"));
-  const vhost3 = createVirtualHost("lab3", () => attestor.awardRootLocal("lab3"));
+  let actualPort = 0;
+  const httpServer = http.createServer((req, res) => {
+    Promise.resolve(handler(req, res)).catch(() => {
+      try {
+        sendJson(res, 500, { ok: false, error: "internal error" });
+      } catch {
+        /* ignore */
+      }
+    });
+  });
 
-  const lab1 = createLab1({ vhost: vhost1 });
-  const lab2 = createLab2({ vhost: vhost2 });
-  const lab3 = createLab3({ vhost: vhost3 });
-
-  const servers = [];
-  const actualPorts = { lab1: 0, lab2: 0, lab3: 0 };
-
-  function makeServer(handler, name) {
-    return http.createServer((req, res) => {
-      Promise.resolve(handler(req, res)).catch(() => {
-        try {
-          sendJson(res, 500, { ok: false, error: "internal error" });
-        } catch {
-          /* ignore */
-        }
-      });
-      req.on("error", () => {});
-      res.on("error", () => {});
-      void name;
+  function listen(port) {
+    return new Promise((resolve, reject) => {
+      const onErr = (e) => {
+        httpServer.removeListener("listening", onOk);
+        reject(e);
+      };
+      const onOk = () => {
+        httpServer.removeListener("error", onErr);
+        resolve();
+      };
+      httpServer.once("error", onErr);
+      httpServer.once("listening", onOk);
+      httpServer.listen(port, "127.0.0.1");
     });
   }
+  let bound = false;
+  for (let offset = 0; offset <= 30; offset++) {
+    try {
+      await listen(opts.port + offset);
+      actualPort = opts.port + offset;
+      bound = true;
+      break;
+    } catch (e) {
+      if (e && e.code === "EADDRINUSE") continue;
+      throw e;
+    }
+  }
+  if (!bound) throw new Error("no free localhost port near " + opts.port);
 
-  async function bindWithFallback(name, handler, preferred) {
-    let lastErr = null;
-    for (let offset = 0; offset <= 50; offset++) {
-      const port = preferred + offset;
-      const srv = makeServer(handler, name);
-      try {
-        await new Promise((resolve, reject) => {
-          const onError = (err) => {
-            srv.removeListener("listening", onListening);
-            reject(err);
-          };
-          const onListening = () => {
-            srv.removeListener("error", onError);
-            resolve();
-          };
-          srv.once("error", onError);
-          srv.once("listening", onListening);
-          srv.listen(port, "127.0.0.1");
-        });
-        return { srv, port };
-      } catch (e) {
-        lastErr = e;
-        try {
-          srv.close();
-        } catch {
-          /* ignore */
-        }
-        if (e && e.code === "EADDRINUSE") continue;
-        throw e;
+  console.log("");
+  console.log("OffSec vs DefSec — AegisVault local lab pack");
+  console.log("Student : " + cfg.student_name + " <" + cfg.student_email + ">");
+  console.log("Control : " + serverBase);
+  console.log("Launcher: http://localhost:" + actualPort);
+  console.log("");
+  console.log("Activation key = your current Aegis Vault account password.");
+  console.log("Keep this window open while solving AegisVault.exe.");
+  console.log("");
+
+  if (opts.launch) {
+    const exePath = path.join(ROOT, "bin", "AegisVault.exe");
+    let cmd = exePath;
+    let args = [];
+    if (process.platform !== "win32") {
+      const wine = spawnSync("sh", ["-c", "command -v wine64 || command -v wine"], { encoding: "utf8" });
+      const wineBin = (wine.stdout || "").trim().split("\n")[0];
+      if (!wineBin) {
+        console.log("AegisVault.exe needs Windows x64 or Wine. Install Wine and run: wine bin/AegisVault.exe");
+        console.log("(The launcher is still running at http://localhost:" + actualPort + ")");
+        cmd = null;
+      } else {
+        cmd = wineBin;
+        args = [exePath];
       }
     }
-    throw lastErr || new Error("no free port near " + preferred);
+    if (cmd) {
+      const child = spawn(cmd, args, {
+        stdio: "inherit",
+        env: {
+          ...process.env,
+          AEGIS_TICKET: ticket,
+          AEGIS_PORT: String(actualPort),
+        },
+      });
+      child.on("error", (e) => console.error("Could not start AegisVault.exe: " + e.message));
+      child.on("exit", (code) => console.log("AegisVault.exe exited (code " + code + "). Launcher still running at http://localhost:" + actualPort));
+    }
   }
-
-  async function launcherHandler(req, res) {
-    const u = new URL(req.url || "/", "http://localhost");
-    const p = u.pathname;
-    const method = (req.method || "GET").toUpperCase();
-    if (method === "GET" && p === "/api/local/status") {
-      return sendJson(res, 200, attestor.snapshot());
-    }
-    if (method === "POST" && p === "/api/local/attest") {
-      const b = await readJson(req);
-      const lab = String(b.lab || "");
-      if (!LAB_POINTS[lab]) return sendJson(res, 400, { ok: false, error: "invalid lab" });
-      const r = await attestor.attest(lab, { force: true });
-      return sendJson(res, r.ok ? 200 : 502, r);
-    }
-    if (method === "GET" && p === "/api/health") {
-      return sendJson(res, 200, { ok: true, service: "local-labs-launcher" });
-    }
-    if (method === "GET" && p === "/robots.txt") {
-      return sendText(res, 200, "User-agent: *\nDisallow: /\n", "text/plain");
-    }
-    if (method === "GET" && p === "/") {
-      return sendHtml(res, 200, launcherPage(cfg, actualPorts));
-    }
-    if (p.startsWith("/api/")) return sendJson(res, 404, { ok: false, error: "not found" });
-    return sendText(res, 404, "Not found");
-  }
-
-  const lab1Bind = await bindWithFallback("aurora-notes", lab1, requested.lab1);
-  actualPorts.lab1 = lab1Bind.port;
-  servers.push(lab1Bind.srv);
-  const lab2Bind = await bindWithFallback("opsagent", lab2, requested.lab2);
-  actualPorts.lab2 = lab2Bind.port;
-  servers.push(lab2Bind.srv);
-  const lab3Bind = await bindWithFallback("vaultward", lab3, requested.lab3);
-  actualPorts.lab3 = lab3Bind.port;
-  servers.push(lab3Bind.srv);
-  const launcherBind = await bindWithFallback("launcher", launcherHandler, requested.launcher);
-  const launcherPort = launcherBind.port;
-  servers.push(launcherBind.srv);
-
-  const rebased = [
-    ["launcher", requested.launcher, launcherPort],
-    ["lab1", requested.lab1, actualPorts.lab1],
-    ["lab2", requested.lab2, actualPorts.lab2],
-    ["lab3", requested.lab3, actualPorts.lab3],
-  ].filter((row) => row[1] !== row[2]);
-
-  console.log("");
-  console.log("OffSec vs DefSec — Local Labs (no Docker, Node.js " + process.versions.node + ")");
-  console.log("Student: " + (cfg.student_name || "unknown") + " → " + (cfg.server || "no server"));
-  if (rebased.length) {
-    console.log(
-      "Preferred port(s) busy — switched to open ports: " +
-        rebased.map((r) => r[0] + " " + r[1] + " → " + r[2]).join(", "),
-    );
-  }
-  console.log("");
-  console.log("  Launcher / solve status : http://localhost:" + launcherPort);
-  console.log("  Lab 1 — Aurora Notes    : http://localhost:" + actualPorts.lab1 + "  (250 pts)");
-  console.log("  Lab 2 — OpsAgent        : http://localhost:" + actualPorts.lab2 + "  (300 pts)");
-  console.log("  Lab 3 — Vaultward       : http://localhost:" + actualPorts.lab3 + "  (400 pts)");
-  console.log("");
-  console.log("Root access in a lab auto-reports the solve to the leaderboard.");
-  console.log("Press Ctrl+C to stop.");
 }
 
 main().catch((e) => {
-  if (e && e.code === "EADDRINUSE") {
-    console.error(
-      "Port already in use (" + (e.port || "?") + "). Stop the other process or pass --launcher-port/--lab1-port/--lab2-port/--lab3-port.",
-    );
-  } else {
-    console.error(e);
-  }
+  console.error(e && e.stack ? e.stack : String(e));
   process.exit(1);
 });

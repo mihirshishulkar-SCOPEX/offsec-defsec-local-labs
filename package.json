@@ -1,9 +1,9 @@
 {
   "name": "offsec-defsec-local-labs",
-  "version": "2.0.0",
+  "version": "3.0.0",
   "private": true,
   "type": "module",
-  "description": "OffSec vs DefSec localhost labs (Aurora Notes, OpsAgent, Vaultward). No Docker, Node.js 18+. Root access auto-reports to the hosted leaderboard.",
+  "description": "OffSec vs DefSec — AegisVault.exe local lab pack. Native Windows x64 challenge with three exploit stages. Current account password is the activation key; stage roots auto-verify on the hosted leaderboard.",
   "scripts": {
     "start": "node server.mjs"
   },
