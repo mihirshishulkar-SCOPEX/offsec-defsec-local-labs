@@ -302,7 +302,8 @@ async function drainBotQueue() {
   botBusy = true;
   while (botQueue.length) {
     const url = botQueue.shift();
-    console.log("Moderator bot reviewing ticket:", url);
+    const ticketId = /ticket=(\d+)/.exec(url)?.[1] ?? "?";
+    console.log("Moderator bot reviewing ticket #" + ticketId);
     await runBotVisit(url);
   }
   botBusy = false;
