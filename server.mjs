@@ -1,8 +1,12 @@
-// AegisVault local lab launcher — starts AegisVault.exe and relays its
-// activation + stage solves to the hosted OffSec vs DefSec control plane.
+// AegisVault local lab launcher — starts AegisVault.exe, proxies activation and
+// hint purchases, runs the headless moderator bot, and relays stage solves to the
+// hosted OffSec vs DefSec control plane.
 import http from "node:http";
 import https from "node:https";
 import path from "node:path";
+import fs from "node:fs";
+import os from "node:os";
+import net from "node:net";
 import { fileURLToPath } from "node:url";
 import { createHmac, randomBytes } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
@@ -10,10 +14,11 @@ import { spawn, spawnSync } from "node:child_process";
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const LAB_POINTS = { lab1: 250, lab2: 300, lab3: 400 };
 const LAB_NAMES = {
-  lab1: "AegisVault I — License Core",
-  lab2: "AegisVault II — Telemetry Uplink",
-  lab3: "AegisVault III — Policy Audit",
+  lab1: "AegisVault — Stage 1: SSRF",
+  lab2: "AegisVault — Stage 2: XSS to RCE",
+  lab3: "AegisVault — Stage 3: Price Tampering",
 };
+const HINT_COSTS = { lab1: 50, lab2: 75, lab3: 100 };
 const DEFAULT_SERVER = "https://redteam-blueteam-arena.lovable.app";
 
 function usage() {
@@ -29,8 +34,13 @@ Options:
   --no-launch      do not start AegisVault.exe automatically
   --help           show this help
 
-The activation key for AegisVault.exe is your current Aegis Vault account password
-(the password from your approval email).`;
+Unlock AegisVault.exe with the same account email and password issued for your
+approved student account (the credentials used to sign in at /join).
+
+Target vulnerabilities (hidden inside the .exe):
+  Stage 1  SSRF               250 pts   optional hint -50 pts
+  Stage 2  XSS to RCE         300 pts   optional hint -75 pts
+  Stage 3  Price Tampering    400 pts   optional hint -100 pts`;
 }
 
 function parseArgs(argv) {
@@ -126,15 +136,31 @@ function sendJson(res, status, obj) {
   res.end(data);
 }
 
+function getFreePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const p = srv.address().port;
+      srv.close(() => resolve(p));
+    });
+  });
+}
+
 function launcherPage(cfg, port, session) {
   const stages = ["lab1", "lab2", "lab3"].map((lab, i) => {
     const done = session.solved[lab];
-    return `<div class="stage ${done ? "done" : ""}">
+    const active = i === 0 ? !done : session.solved["lab" + i] && !done;
+    const status = done ? "verified on leaderboard" : active ? "active — solve inside AegisVault.exe" : "locked";
+    return `<div class="stage ${done ? "done" : active ? "active" : "locked"}">
       <div class="num">0${i + 1}</div>
-      <div><b>${LAB_NAMES[lab]}</b><div class="muted">${LAB_POINTS[lab]} pts · ${done ? "verified on leaderboard" : "pending"}</div></div>
+      <div><b>${LAB_NAMES[lab]}</b>
+      <div class="muted">${LAB_POINTS[lab]} pts · optional hint −${HINT_COSTS[lab]} pts · ${status}</div></div>
     </div>`;
   }).join("");
   const esc = (s) => String(s || "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+  const target = session.webPort ? `http://127.0.0.1:${session.webPort}/` : "";
   return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>AegisVault — Local Lab Launcher</title>
 <style>
@@ -145,20 +171,146 @@ h1{font-size:26px;margin:12px 0 4px}p{color:#8ea2be;font-size:13px}.muted{color:
 code{font-family:ui-monospace,Consolas,monospace;color:#22d3ee;font-size:12px}
 .stage{display:flex;align-items:center;gap:12px;padding:12px 14px;border:1px solid #1f2d46;border-radius:10px;background:#0b1424;margin-top:8px}
 .stage .num{font:700 11px ui-monospace,Consolas,monospace;color:#22d3ee;width:28px}.stage.done{border-color:#166b54;background:#0b2b25}.stage.done .num{color:#34d399}
+.stage.active{border-color:#155e75;background:#0a2233}.stage.locked{opacity:.55}
 .ok{color:#34d399}.warn{color:#fbbf24}.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:10px}
+.target{font:700 18px ui-monospace,Consolas,monospace;color:#22d3ee;margin-top:8px;word-break:break-all}
+a.btn{display:inline-block;margin-top:10px;padding:8px 14px;border-radius:8px;background:#22d3ee;color:#05101b;font-weight:700;text-decoration:none;font-size:12px}
 </style></head><body><div class="wrap">
 <span class="pill">AegisVault · local lab pack</span>
 <h1>OffSec vs DefSec — AegisVault.exe</h1>
 <p>Student: <b>${esc(cfg.student_name || "unknown")}</b> · <code>${esc(cfg.student_email || "")}</code><br>
 Keep this launcher window open while you work in AegisVault.exe. The executable sends verified stage completions back through this local channel.</p>
 <div class="card">
-  <div class="row"><b>Console access</b><span class="${session.unlocked ? "ok" : "warn"}">${session.unlocked ? "unlocked" : "awaiting current account password"}</span></div>
-  <p class="muted">The activation key for AegisVault.exe is your current account password from the approval email. Nothing is stored by this launcher.</p>
-  <div>${stages}</div>
+  <div class="row"><b>Target endpoint</b><span class="${target ? "ok" : "warn"}">${target ? "LIVE" : "waiting for AegisVault.exe"}</span></div>
+  ${target ? `<div class="target">${esc(target)}</div><a class="btn" href="${esc(target)}" target="_blank" rel="noreferrer">Open target ↗</a>` : `<p class="muted">The target starts after you unlock AegisVault.exe.</p>`}
   <div class="row"><span class="muted">Launcher port ${port} · control plane ${esc(cfg.server || "")}</span></div>
+  <div class="row"><b>Console access</b><span class="${session.unlocked ? "ok" : "warn"}">${session.unlocked ? "unlocked" : "awaiting account email + password"}</span></div>
+  <p class="muted">AegisVault.exe asks for the same account email and password issued for your approved student account. Nothing is stored by this launcher.</p>
+  <div>${stages}</div>
 </div>
-<p class="muted" style="margin-top:18px">If AegisVault.exe is not open, run <code>bin/AegisVault.exe</code> manually from a terminal started by this launcher, or restart <code>start.bat / start.sh</code>.</p>
+<p class="muted" style="margin-top:18px">Vulnerabilities are hidden inside AegisVault.exe: SSRF → stored XSS to RCE → price tampering. Optional hints are revealed inside the console and permanently deduct 50 / 75 / 100 leaderboard points.</p>
 </div><script>setTimeout(function(){location.reload()},2500)</script></body></html>`;
+}
+
+// ---------------------------------------------------------------------------
+// Moderator bot (headless Chrome/Edge). Visits /admin/review links sent by
+// AegisVault.exe after a support ticket is submitted.
+// ---------------------------------------------------------------------------
+let botBusy = false;
+const botQueue = [];
+
+function findBrowser() {
+  const envPath = process.env.CHROME_PATH || process.env.BROWSER_PATH;
+  if (envPath && fs.existsSync(envPath)) return envPath;
+  const candidates = [];
+  if (process.platform === "win32") {
+    const pf = process.env.ProgramFiles || "C:\\Program Files";
+    const pf86 = process.env["ProgramFiles(x86)"] || "C:\\Program Files (x86)";
+    const local = process.env.LOCALAPPDATA || "";
+    candidates.push(
+      path.join(pf, "Google", "Chrome", "Application", "chrome.exe"),
+      path.join(pf86, "Google", "Chrome", "Application", "chrome.exe"),
+      path.join(local, "Google", "Chrome", "Application", "chrome.exe"),
+      path.join(pf86, "Microsoft", "Edge", "Application", "msedge.exe"),
+      path.join(pf, "Microsoft", "Edge", "Application", "msedge.exe"),
+    );
+  } else if (process.platform === "darwin") {
+    candidates.push(
+      "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+      "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+      "/Applications/Chromium.app/Contents/MacOS/Chromium",
+    );
+  } else {
+    const which = spawnSync(
+      "sh",
+      ["-c", "command -v google-chrome || command -v google-chrome-stable || command -v chromium || command -v chromium-browser"],
+      { encoding: "utf8" },
+    );
+    const found = (which.stdout || "").trim().split("\n")[0];
+    if (found && fs.existsSync(found)) return found;
+    candidates.push("/usr/bin/google-chrome", "/usr/bin/chromium", "/usr/bin/chromium-browser");
+  }
+  for (const c of candidates) {
+    try {
+      if (c && fs.existsSync(c)) return c;
+    } catch {
+      /* ignore */
+    }
+  }
+  return "";
+}
+
+let cachedBrowser = "";
+function runBotVisit(url) {
+  if (!cachedBrowser) cachedBrowser = findBrowser();
+  if (!cachedBrowser) {
+    console.warn("Moderator bot: Chrome/Edge not found — cannot review support tickets.");
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    let tmp = "";
+    try {
+      tmp = fs.mkdtempSync(path.join(os.tmpdir(), "aegis-bot-"));
+    } catch {
+      tmp = "";
+    }
+    const args = [
+      "--headless=new",
+      "--disable-gpu",
+      "--no-sandbox",
+      "--disable-dev-shm-usage",
+      "--no-first-run",
+      "--no-default-browser-check",
+      "--disable-background-networking",
+      "--no-proxy-server",
+      ...(tmp ? [`--user-data-dir=${tmp}`] : []),
+      "--virtual-time-budget=9000",
+      "--dump-dom",
+      url,
+    ];
+    const child = spawn(cachedBrowser, args, { stdio: "ignore", windowsHide: true });
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      try {
+        if (tmp) fs.rmSync(tmp, { recursive: true, force: true });
+      } catch {
+        /* ignore */
+      }
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        /* ignore */
+      }
+      finish();
+    }, 15000);
+    child.on("exit", finish);
+    child.on("error", (e) => {
+      console.warn("Moderator bot failed to start:", e && e.message ? e.message : e);
+      finish();
+    });
+  });
+}
+
+async function drainBotQueue() {
+  if (botBusy) return;
+  botBusy = true;
+  while (botQueue.length) {
+    const url = botQueue.shift();
+    console.log("Moderator bot reviewing ticket:", url);
+    await runBotVisit(url);
+  }
+  botBusy = false;
+}
+
+function enqueueBot(url) {
+  botQueue.push(url);
+  void drainBotQueue();
 }
 
 async function main() {
@@ -194,7 +346,8 @@ async function main() {
   }
 
   const ticket = randomBytes(24).toString("hex");
-  const session = { unlocked: false, solved: { lab1: false, lab2: false, lab3: false } };
+  const webPort = opts.launch ? await getFreePort() : 0;
+  const session = { unlocked: false, solved: { lab1: false, lab2: false, lab3: false }, webPort };
   const serverBase = opts.server.replace(/\/$/, "");
 
   function authorized(req, body) {
@@ -219,6 +372,7 @@ async function main() {
           student_email: cfg.student_email,
           unlocked: session.unlocked,
           stages: session.solved,
+          target_url: session.webPort ? `http://127.0.0.1:${session.webPort}/` : null,
         });
       }
       if (method === "GET" && p === "/robots.txt") {
@@ -229,12 +383,13 @@ async function main() {
       if (method === "POST" && p === "/api/verify-password") {
         const body = await readBody(req);
         if (!authorized(req, body)) return sendJson(res, 403, { ok: false, error: "invalid session" });
+        const email = String(body.email || "").trim();
         const password = String(body.password || "");
-        if (!password) return sendJson(res, 400, { ok: false, error: "password required" });
+        if (!email || !password) return sendJson(res, 400, { ok: false, error: "email and password required" });
         try {
           const r = await requestJson(`${serverBase}/api/labs/local/verify-password`, {
             method: "POST",
-            body: { id: cfg.student_id, token: opts.token, password },
+            body: { id: cfg.student_id, token: opts.token, email, password },
           });
           if (r.status === 200 && r.json && r.json.ok === true) {
             session.unlocked = true;
@@ -244,9 +399,36 @@ async function main() {
             ok: false,
             error: (r.json && r.json.error) || "activation failed",
           });
-        } catch (e) {
+        } catch {
           return sendJson(res, 502, { ok: false, error: "control plane unreachable" });
         }
+      }
+      if (method === "POST" && p === "/api/hint") {
+        const body = await readBody(req);
+        if (!authorized(req, body)) return sendJson(res, 403, { ok: false, error: "invalid session" });
+        const lab = String(body.lab || "");
+        if (!["lab1", "lab2", "lab3"].includes(lab)) {
+          return sendJson(res, 400, { ok: false, error: "bad lab" });
+        }
+        try {
+          const r = await requestJson(`${serverBase}/api/labs/local/hint`, {
+            method: "POST",
+            body: { id: cfg.student_id, token: opts.token, lab },
+          });
+          return sendJson(res, r.status, r.json || { ok: false, error: "hint failed" });
+        } catch {
+          return sendJson(res, 502, { ok: false, error: "control plane unreachable" });
+        }
+      }
+      if (method === "POST" && p === "/api/bot/visit") {
+        const body = await readBody(req);
+        if (!authorized(req, body)) return sendJson(res, 403, { ok: false, error: "invalid session" });
+        const url = String(body.url || "");
+        if (!/^http:\/\/127\.0\.0\.1:\d+\/admin\/review\?ticket=\d+&k=[0-9a-f]+$/.test(url)) {
+          return sendJson(res, 400, { ok: false, error: "invalid review url" });
+        }
+        enqueueBot(url);
+        return sendJson(res, 200, { ok: true, queued: true });
       }
       if (method === "POST" && p === "/api/solve") {
         const body = await readBody(req);
@@ -290,7 +472,7 @@ async function main() {
             already: Boolean(at.json.already),
             labs_solved: at.json.labs_solved,
           });
-        } catch (e) {
+        } catch {
           return sendJson(res, 502, { ok: false, error: "control plane unreachable" });
         }
       }
@@ -347,10 +529,13 @@ async function main() {
   console.log("Student : " + cfg.student_name + " <" + cfg.student_email + ">");
   console.log("Control : " + serverBase);
   console.log("Launcher: http://localhost:" + actualPort);
+  if (webPort) console.log("Target  : http://127.0.0.1:" + webPort + "/  (starts after console unlock)");
   console.log("");
-  console.log("Activation key = your current Aegis Vault account password.");
+  console.log("Activation = your approved account email + password.");
+  console.log("Stages: SSRF -> XSS to RCE -> Price Tampering. Hints cost 50/75/100 pts.");
   console.log("Keep this window open while solving AegisVault.exe.");
   console.log("");
+  console.log("Moderator bot browser: " + (findBrowser() || "NOT FOUND (install Chrome/Edge for stage 2)"));
 
   if (opts.launch) {
     const exePath = path.join(ROOT, "bin", "AegisVault.exe");
@@ -375,6 +560,8 @@ async function main() {
           ...process.env,
           AEGIS_TICKET: ticket,
           AEGIS_PORT: String(actualPort),
+          AEGIS_EMAIL: cfg.student_email,
+          AEGIS_WEB_PORT: webPort ? String(webPort) : "",
         },
       });
       child.on("error", (e) => console.error("Could not start AegisVault.exe: " + e.message));

@@ -1,9 +1,9 @@
 {
   "name": "offsec-defsec-local-labs",
-  "version": "3.0.0",
+  "version": "4.0.0",
   "private": true,
   "type": "module",
-  "description": "OffSec vs DefSec — AegisVault.exe local lab pack. Native Windows x64 challenge with three exploit stages. Current account password is the activation key; stage roots auto-verify on the hosted leaderboard.",
+  "description": "OffSec vs DefSec \u2014 AegisVault.exe local lab pack. Native Windows x64 target with SSRF, stored XSS to RCE and price tampering stages, hint purchases, and admin bot.",
   "scripts": {
     "start": "node server.mjs"
   },
